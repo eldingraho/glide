@@ -1,0 +1,88 @@
+# Manual fallback release workflow. Day-to-day releases are built and published
+# locally via ./scripts/release.sh so they finish in seconds without waiting for a macOS runner.
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v1.0.6)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as a pre-release (not auto-installed by updater)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Import signing certificate
+        env:
+          P12: ${{ secrets.SIGNING_CERT_P12 }}
+          P12_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/glide.keychain-db"
+          KCPW=$(uuidgen)
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          ID=$(security find-identity -p codesigning "$KC" | awk '/"Glide Release"/ {print $2; exit}')
+          test -n "$ID"
+          echo "GLIDE_SIGN_IDENTITY=$ID" >> "$GITHUB_ENV"
+
+      - name: Build app
+        env:
+          GLIDE_VERSION: ${{ inputs.tag }}
+          GLIDE_BUILD: ${{ github.run_number }}
+        run: |
+          GLIDE_VERSION="${GLIDE_VERSION#v}" ./build.sh
+          codesign --verify --strict build/Glide.app
+          codesign -dr - build/Glide.app
+
+      # Same suites as scripts/release.sh. All are headless (no Accessibility grant, event tap,
+      # synthetic input, or windows). --sectest round-trips throwaway items through the default
+      # keychain, so a fresh unlocked one is made the default first (see ci.yml).
+      - name: Test
+        run: |
+          KC="$RUNNER_TEMP/sectest.keychain-db"
+          security create-keychain -p sectest "$KC"
+          security set-keychain-settings "$KC"
+          security unlock-keychain -p sectest "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -d user -s "$KC"
+          for t in --geotest --sectest --reltest-input --reltest-session --uitest; do
+            build/Glide.app/Contents/MacOS/Glide "$t"
+          done
+
+      - name: Package and sign update
+        env:
+          GLIDE_UPDATE_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          ditto -c -k --keepParent build/Glide.app Glide.zip
+          swift scripts/updatekey.swift sign Glide.zip > Glide.zip.sig
+          PUB=$(grep -o 'publicKey = "[^"]*"' Sources/Glide/Updater.swift | cut -d'"' -f2)
+          swift scripts/updatekey.swift verify "$PUB" Glide.zip Glide.zip.sig
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          ARGS=("$TAG" Glide.zip Glide.zip.sig --title "Glide $TAG" --generate-notes)
+          if [ "$PRERELEASE" = "true" ]; then ARGS+=(--prerelease); fi
+          gh release create "${ARGS[@]}"

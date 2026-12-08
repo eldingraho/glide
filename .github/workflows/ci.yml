@@ -1,0 +1,44 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Every self-test suite below is headless: none needs the Accessibility (TCC) grant, creates an
+# event tap, posts synthetic input, or opens a window (they only build CGEvents in memory, which
+# works without Accessibility). The one environment dependency is --sectest's Keychain round-trip,
+# which writes and deletes throwaway items in the default file-based keychain; the runner's login
+# keychain may be locked or prompt, so a fresh, unlocked keychain is made the default first.
+#
+# Left out:
+#  - plain --nettest and its --bad-psk / --legacy-* / --udp-blocked modes: they find each other via
+#    Bonjour (mDNS), which macOS Local Network privacy can block for an unbundled binary on a runner.
+#  - --bleprobe: needs real Bluetooth hardware and the Bluetooth permission.
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: swift build -c release
+      - name: Geometry and version tests
+        run: .build/release/Glide --geotest
+      - name: Use a throwaway default keychain for --sectest
+        run: |
+          KC="$RUNNER_TEMP/sectest.keychain-db"
+          security create-keychain -p sectest "$KC"
+          security set-keychain-settings "$KC"
+          security unlock-keychain -p sectest "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -d user -s "$KC"
+      - name: Security tests
+        run: .build/release/Glide --sectest
+      - name: Input reliability tests
+        run: .build/release/Glide --reltest-input
+      - name: Session reliability tests
+        run: .build/release/Glide --reltest-session
+      - name: UI logic tests
+        run: .build/release/Glide --uitest
+      # Loopback only: Bonjour is disabled and the Links dial 127.0.0.1 directly (ports 47830-47841).
+      - name: Network test (direct loopback candidate, no Bonjour)
+        run: .build/release/Glide --nettest --ble-candidate
