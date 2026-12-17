@@ -23,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ctl.ble.onPairingUIUpdate = { [weak self] state in self?.pairNearbyWindow?.update(state: state) }
         updateIcon()
 
-        updater.isBusy = { [weak self] in self.map { $0.ctl.isControllingRemote || $0.ctl.isDriven } ?? false }
+        updater.isBusy = { [weak self] in self.map { $0.ctl.isControllingRemote || $0.ctl.isDriven || $0.ctl.isAligning } ?? false }
         ctl.link.onVersionMismatch = { [weak self] in DispatchQueue.main.async { self?.updater.versionMismatch() } }
         updater.start()
 
@@ -294,6 +294,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switchItem.isEnabled = ctl.link.isConnected && s.enabled && (!s.cursorLocked || ctl.isControllingRemote || ctl.isDriven)
             menu.addItem(switchItem)
             menu.addItem(ClosureItem("Arrange Displays…") { [weak self] in self?.showArrange() })
+            let alignItem = ClosureItem("Align Displays Visually…") { [weak self] in self?.ctl.startVisualAlign() }
+            alignItem.isEnabled = ctl.link.isConnected && s.enabled && !ctl.arrangement.peer.isEmpty && !ctl.isAligning
+            menu.addItem(alignItem)
         } else {
             menu.addItem(ClosureItem("Pair Nearby Mac…") { [weak self] in self?.showPairNearby() })
             menu.addItem(ClosureItem("Enter Pairing Code…") { [weak self] in self?.askPairingCode() })

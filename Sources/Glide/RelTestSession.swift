@@ -14,6 +14,7 @@ enum RelTestSession: TestGeometry {
         testSessionTransitions()
         testDragResetsLastClick()
         testCursorLockedAndResetSync()
+        testVisualAlignSession()
         tally.finish("reliability session")
     }
 
@@ -496,6 +497,99 @@ enum RelTestSession: TestGeometry {
         check(!target.isDriven, "resetSync synchronously exits driven state")
         let sentLeave = targetSent.contains { if case .leave = $0 { return true }; return false }
         check(sentLeave, "resetSync sends .leave when exiting driven state")
+    }
+
+    private static func testVisualAlignSession() {
+        print("— Visual alignment session state machine")
+        check(!Controller.canStartRemote(enabled: true, connected: true, driven: false, screenLocked: false,
+                                         hasPeerDisplays: true, cursorLocked: false, aligning: true),
+              "canStartRemote returns false while aligning")
+
+        let suiteName = "com.personal.glide.reltest.align.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            check(false, "create throwaway UserDefaults suite for visual align test")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults, pairingStore: NullPairingStore())
+        let fakeNow: UInt64 = 20_000_000_000
+        var sourceSent: [Msg] = []
+        var targetSent: [Msg] = []
+        var targetWakes = 0
+
+        let source = makeTestController(settings, asSource: true, now: { fakeNow },
+                                        onSendControl: { sourceSent.append($0) })
+        let target = makeTestController(settings, asSource: false, now: { fakeNow },
+                                        wakeDisplay: { targetWakes += 1 },
+                                        onSendControl: { targetSent.append($0) })
+        source.testSetPeerSupportsVisualAlign(true)
+        target.testSetPeerSupportsVisualAlign(true)
+
+        // Start visual align on source: exits remote/driven, enters .initiator, sends .align(true, nil)
+        source.testStartVisualAlign()
+        check(source.isAligning && source.visualAlignRole == .initiator, "initiator enters .initiator align role")
+        check(!source.testCanStartRemote(), "initiator blocks remote crossing while aligning")
+        check(sourceSent.count == 1 && {
+            if case .align(active: true, side: nil) = sourceSent[0] { return true }
+            return false
+        }(), "initiator sends .align(active: true, side: nil)")
+
+        // Deliver to target: enters .target, wakes display, blocks crossing
+        for m in sourceSent { target.testReceive(m) }
+        sourceSent.removeAll()
+        check(target.isAligning && target.visualAlignRole == .target, "peer enters .target align role")
+        check(targetWakes == 1, "peer wakes display when entering visual align target mode")
+        check(!target.testCanStartRemote(), "peer blocks remote crossing while aligning")
+
+        // Hover updates deduplicate identical sides and forward changes
+        source.testUpdateVisualAlignHover(side: .right)
+        source.testUpdateVisualAlignHover(side: .right)
+        check(sourceSent.count == 1 && {
+            if case .align(active: true, side: .right) = sourceSent[0] { return true }
+            return false
+        }(), "initiator sends .align(true, .right) once per side change")
+        for m in sourceSent { target.testReceive(m) }
+        sourceSent.removeAll()
+        check(target.testAlignHoveredSide == .right && targetWakes == 1,
+              "peer updates hovered side to .right without re-waking display")
+
+        // Commit alignment: sends .layout + .align(false, nil), both Macs adopt exact mirrored offset and exit align
+        source.testCommitVisualAlign(side: .right, at: CGPoint(x: 1439, y: 650))
+        check(!source.isAligning && source.testCanStartRemote(), "commit exits align mode and restores crossing on initiator")
+        let expectedOffset = CGPoint(x: 1440, y: (650 - 982.0 / 2.0).rounded()) // (1440, 159)
+        check(source.arrangement.layout.offset == expectedOffset,
+              "initiator adopts exact visually aligned offset (got \(String(describing: source.arrangement.layout.offset)))")
+        let sentLayout = sourceSent.contains { if case .layout = $0 { return true }; return false }
+        let sentAlignOff = sourceSent.contains { if case .align(active: false, side: nil) = $0 { return true }; return false }
+        check(sentLayout && sentAlignOff, "commit sends both .layout and .align(false, nil)")
+
+        for m in sourceSent { target.testReceive(m) }
+        sourceSent.removeAll()
+        check(!target.isAligning && target.testCanStartRemote(), "peer exits align mode on .align(false, nil)")
+        check(target.arrangement.layout.offset == CGPoint(x: -expectedOffset.x, y: -expectedOffset.y),
+              "peer adopts exact mirrored offset (got \(String(describing: target.arrangement.layout.offset)))")
+
+        // Cancel from peer side notifies initiator and dismisses both
+        source.testStartVisualAlign()
+        for m in sourceSent { target.testReceive(m) }
+        sourceSent.removeAll()
+        targetSent.removeAll()
+        target.testCancelVisualAlign(notifyPeer: true)
+        check(!target.isAligning, "peer cancel clears target align role")
+        for m in targetSent { source.testReceive(m) }
+        check(!source.isAligning, "peer cancel propagates .align(false, nil) and clears initiator")
+
+        // Legacy peer without PeerCaps.visualAlign: initiator still aligns locally without sending .align
+        source.testSetPeerSupportsVisualAlign(false)
+        sourceSent.removeAll()
+        source.testStartVisualAlign()
+        source.testUpdateVisualAlignHover(side: .left)
+        let anyAlignSent = sourceSent.contains { if case .align = $0 { return true }; return false }
+        check(source.isAligning && !anyAlignSent, "legacy peer without visualAlign cap never receives .align messages")
+        source.testCancelVisualAlign(notifyPeer: true)
+        let anyAlignCancelSent = sourceSent.contains { if case .align = $0 { return true }; return false }
+        check(!source.isAligning && !anyAlignCancelSent, "cancelling against legacy peer never sends .align")
     }
 
     private static func makeTestController(_ settings: Settings, asSource: Bool, now: @escaping () -> UInt64,

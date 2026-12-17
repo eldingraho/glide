@@ -73,6 +73,7 @@ final class Link {
         var viable = true
         var peerSupportsTCPFallback: Bool { (peerCaps & PeerCaps.tcpFallback) != 0 }
         var peerSupportsBLEBeacon: Bool { (peerCaps & PeerCaps.bleBeacon) != 0 }
+        var peerSupportsVisualAlign: Bool { (peerCaps & PeerCaps.visualAlign) != 0 }
         init(_ c: NWConnection, outbound: Bool, seq: UInt64, remoteIP: Data?, candidateSource: CandidateSource? = nil) {
             self.c = c; self.outbound = outbound; self.seq = seq; self.remoteIP = remoteIP
             self.candidateSource = candidateSource
@@ -179,6 +180,7 @@ final class Link {
     private var _tcpSuite: UInt16?
     private var _udpSuite: UInt16?
     private var _peerSupportsTCPFallback = false
+    private var _peerSupportsVisualAlign = false
     private var _tcpMovesSent = 0
     private var _tcpMovesCoalesced = 0
     private var _pathChangeCount = 0
@@ -192,6 +194,7 @@ final class Link {
     var isForwardSecret: Bool { stateLock.withLock { _tcpSuite == Link.forwardSecretSuite && _udpSuite == Link.forwardSecretSuite } }
     var handshakeFailures: Int { stateLock.withLock { _handshakeFailures } }
     var peerSupportsTCPFallback: Bool { stateLock.withLock { _peerSupportsTCPFallback } }
+    var peerSupportsVisualAlign: Bool { stateLock.withLock { _peerSupportsVisualAlign } }
     var tcpMovesSent: Int { stateLock.withLock { _tcpMovesSent } }
     var tcpMovesCoalesced: Int { stateLock.withLock { _tcpMovesCoalesced } }
     var pathChangeCount: Int { stateLock.withLock { _pathChangeCount } }
@@ -827,7 +830,7 @@ final class Link {
             conn.readyAt = nowNs()
             conn.viable = true
             receive(conn) // only read once the PSK handshake has succeeded
-            var caps: UInt32 = 0
+            var caps: UInt32 = PeerCaps.visualAlign
             if !legacyNoTCPFallback { caps |= PeerCaps.tcpFallback }
             if !legacyNoBLEBeacon { caps |= PeerCaps.bleBeacon }
             conn.c.send(content: Link.frame(Msg.hello(id: myID, name: myName, version: Link.protocolVersion,
@@ -885,6 +888,7 @@ final class Link {
             _tcpSuite = tcpSuite
             _udpSuite = nil
             _peerSupportsTCPFallback = conn.peerSupportsTCPFallback
+            _peerSupportsVisualAlign = conn.peerSupportsVisualAlign
         }
         lastPeerID = conn.peerID
         retryDelay = Link.retryBase
@@ -1166,7 +1170,11 @@ final class Link {
         let id = v ? active?.peerID : nil
         stateLock.withLock {
             _connected = v; _peerName = peer; _peerID = id
-            if !v { _tcpSuite = nil; _udpSuite = nil; _peerSupportsTCPFallback = false }
+            if !v {
+                _tcpSuite = nil; _udpSuite = nil
+                _peerSupportsTCPFallback = false
+                _peerSupportsVisualAlign = false
+            }
         }
     }
 

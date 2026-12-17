@@ -301,12 +301,12 @@ struct Layout: Equatable {
 
     func flushSide() -> Side? {
         guard let o = offset else { return nil }
-        return Side.allCases.first { candidate($0, near: o) == o }
+        return Side.allCases.first { flush($0, near: o) == o }
     }
 
     func resettled(wasOn side: Side?) -> CGPoint? {
         guard let o = offset else { return nil }
-        if let side, let c = candidate(side, near: o) { return c }
+        if let side, let c = flush(side, near: o) { return c }
         return snapped(o)
     }
 
@@ -316,6 +316,16 @@ struct Layout: Equatable {
             ? CGPoint(x: 0, y: p.y - facing.midY)
             : CGPoint(x: p.x - facing.midX, y: 0)
         return candidate(side, near: o)
+    }
+
+    /// Exact flush placement that aligns the peer's facing display centerline with `p` along
+    /// `side`, without magnetic edge-pull snapping so laser-aligned offsets stay true.
+    func visuallyAligned(side: Side, at p: CGPoint) -> CGPoint? {
+        guard let facing = Displays.outermost(side.opposite, peer) else { return nil }
+        let o = side.isHorizontal
+            ? CGPoint(x: 0, y: p.y - facing.midY)
+            : CGPoint(x: p.x - facing.midX, y: 0)
+        return flush(side, near: o) ?? candidate(side, near: o)
     }
 
     func placed(on side: Side) -> CGPoint? {

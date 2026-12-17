@@ -208,6 +208,7 @@ final class Controller: CaptureHandler, LinkDelegate {
     let stats = LatencyStats()
     lazy var overlay = EdgeOverlay(style: .target) // main thread only
     lazy var sourceOverlay = EdgeOverlay(style: .source) // main thread only
+    lazy var visualAlign: VisualAlignOverlayController = makeVisualAlignController() // main thread only
     var onStateChange: (() -> Void)?
     var onSecureInputChange: ((Bool) -> Void)?
     var onCaptureFailed: (() -> Void)?
@@ -221,6 +222,9 @@ final class Controller: CaptureHandler, LinkDelegate {
     private var sendControlHook: ((Msg) -> Void)?
     private var sendDatagramHook: ((Msg) -> Void)?
     private var captureActiveOverride: Bool?
+    private var peerSupportsVisualAlignOverride: Bool?
+    private var alignRole: VisualAlignRole?
+    private var alignHoveredSide: Side?
     private var layout: Layout
     private var layoutStamp: UInt64
     private var localInfo: [DisplayInfo]
@@ -404,6 +408,8 @@ final class Controller: CaptureHandler, LinkDelegate {
 
     var isControllingRemote: Bool { lock.withLock { remoteSide != nil } }
     var isDriven: Bool { lock.withLock { driven } }
+    var isAligning: Bool { lock.withLock { alignRole != nil } }
+    var visualAlignRole: VisualAlignRole? { lock.withLock { alignRole } }
     var secureInputActive: Bool { lock.withLock { _secureInputInfo.active } }
     var secureInputInfo: SecureInputInspector.Info { lock.withLock { _secureInputInfo } }
     var usingTCPFallback: Bool { lock.withLock { udpFallback.usingTCP } }
@@ -419,15 +425,15 @@ final class Controller: CaptureHandler, LinkDelegate {
 
     @inline(__always)
     static func canStartRemote(enabled: Bool, connected: Bool, driven: Bool, screenLocked: Bool,
-                               hasPeerDisplays: Bool, cursorLocked: Bool = false) -> Bool {
-        enabled && connected && !driven && !screenLocked && hasPeerDisplays && !cursorLocked
+                               hasPeerDisplays: Bool, cursorLocked: Bool = false, aligning: Bool = false) -> Bool {
+        enabled && connected && !driven && !screenLocked && hasPeerDisplays && !cursorLocked && !aligning
     }
 
     @inline(__always)
     private func canStartRemoteNow(enabled: Bool, connected: Bool, cursorLocked: Bool) -> Bool {
         Self.canStartRemote(enabled: enabled, connected: connected, driven: driven,
                             screenLocked: isSessionBlocked, hasPeerDisplays: !layout.peer.isEmpty,
-                            cursorLocked: cursorLocked)
+                            cursorLocked: cursorLocked, aligning: alignRole != nil)
     }
 
     func refreshSecureInput() {
@@ -558,6 +564,9 @@ final class Controller: CaptureHandler, LinkDelegate {
             }
             self.link.send(.displays(info))
             if let o = self.layout.offset, let s = self.layout.resettled(wasOn: side), s != o { self.commitLayout(s) }
+            if self.alignRole != nil, !self.headless {
+                DispatchQueue.main.async { self.visualAlign.refreshDisplaysIfShowing() }
+            }
             self.notify()
         }
     }
@@ -602,14 +611,102 @@ final class Controller: CaptureHandler, LinkDelegate {
     private func adoptLayout(_ sync: LayoutSync) {
         layout.offset = sync.offset
         layoutStamp = sync.stamp
-        Settings.shared.layout = (layout.offset, layoutStamp)
+        settings.layout = (layout.offset, layoutStamp)
         if !headless {
             Log.layout.info("Adopted layout stamp=\(self.layoutStamp) hasOffset=\(self.layout.offset != nil)")
         }
     }
 
     private func sendLayout() {
-        link.send(.layout(offset: layout.offset.map { CGPoint(x: -$0.x, y: -$0.y) }, stamp: layoutStamp))
+        sendControl(.layout(offset: layout.offset.map { CGPoint(x: -$0.x, y: -$0.y) }, stamp: layoutStamp))
+    }
+
+    private func makeVisualAlignController() -> VisualAlignOverlayController {
+        let overlay = VisualAlignOverlayController()
+        overlay.onHoverSideChange = { [weak self] side in self?.updateVisualAlignHover(side: side) }
+        overlay.onCommit = { [weak self] side, point in self?.commitVisualAlign(side: side, at: point) }
+        overlay.onCancel = { [weak self] in self?.cancelVisualAlign(notifyPeer: true) }
+        return overlay
+    }
+
+    private var peerSupportsVisualAlign: Bool {
+        peerSupportsVisualAlignOverride ?? link.peerSupportsVisualAlign
+    }
+
+    func startVisualAlign() {
+        perform { e in self.startVisualAlignLocked(&e) }
+    }
+
+    func updateVisualAlignHover(side: Side?) {
+        perform { _ in self.updateVisualAlignHoverLocked(side: side) }
+    }
+
+    func commitVisualAlign(side: Side, at point: CGPoint) {
+        perform { e in self.commitVisualAlignLocked(side: side, at: point, &e) }
+    }
+
+    func cancelVisualAlign(notifyPeer: Bool = true) {
+        perform { e in self.endVisualAlignLocked(notifyPeer: notifyPeer, &e) }
+    }
+
+    private func startVisualAlignLocked(_ e: inout Effects) {
+        let connected = sendControlHook != nil || link.isConnected
+        guard connected, !layout.peer.isEmpty, settings.enabled, !isSessionBlocked, !displays.isEmpty else { return }
+        endRemoteAndDrivenLocked(&e, reason: "visual_align")
+        alignRole = .initiator
+        alignHoveredSide = nil
+        let hasCrosshair = peerSupportsVisualAlign
+        if hasCrosshair {
+            sendControl(.align(active: true, side: nil))
+        }
+        if !headless {
+            let peerName = link.peerName ?? "Other Mac"
+            Log.layout.info("Starting visual display alignment peerHasCrosshair=\(hasCrosshair)")
+            e.append {
+                DispatchQueue.main.async {
+                    self.visualAlign.showInitiator(peerName: peerName, peerHasCrosshair: hasCrosshair)
+                }
+            }
+        }
+        notify()
+    }
+
+    private func updateVisualAlignHoverLocked(side: Side?) {
+        guard alignRole == .initiator, alignHoveredSide != side else { return }
+        alignHoveredSide = side
+        if peerSupportsVisualAlign {
+            sendControl(.align(active: true, side: side))
+        }
+    }
+
+    private func commitVisualAlignLocked(side: Side, at point: CGPoint, _ e: inout Effects) {
+        guard alignRole == .initiator else { return }
+        let aligned = layout.visuallyAligned(side: side, at: point)
+        alignRole = nil
+        alignHoveredSide = nil
+        if let o = aligned {
+            commitLayout(o)
+        }
+        if peerSupportsVisualAlign {
+            sendControl(.align(active: false, side: nil))
+        }
+        if !headless {
+            Log.layout.info("Committed visual display alignment side=\(self.sideName(side), privacy: .public) success=\(aligned != nil)")
+        }
+        notify()
+    }
+
+    private func endVisualAlignLocked(notifyPeer: Bool, _ e: inout Effects) {
+        guard alignRole != nil else { return }
+        alignRole = nil
+        alignHoveredSide = nil
+        if notifyPeer, peerSupportsVisualAlign {
+            sendControl(.align(active: false, side: nil))
+        }
+        if !headless {
+            e.append { DispatchQueue.main.async { self.visualAlign.dismiss() } }
+        }
+        notify()
     }
 
     func setScreenLocked(_ locked: Bool) {
@@ -778,11 +875,16 @@ final class Controller: CaptureHandler, LinkDelegate {
         }
     }
 
-    private func endEverything(_ e: inout Effects, reason: String = "reset") {
+    private func endRemoteAndDrivenLocked(_ e: inout Effects, reason: String) {
         cancelPush()
         exitRemote(landing: nil, notifyPeer: true, reason: reason, &e)
         stopBeingDriven(notifyPeer: true, reason: reason, &e)
         if !headless { e.append { self.hideOverlays() } }
+    }
+
+    private func endEverything(_ e: inout Effects, reason: String = "reset") {
+        endVisualAlignLocked(notifyPeer: true, &e)
+        endRemoteAndDrivenLocked(&e, reason: reason)
     }
 
     private func cancelPush() {
@@ -804,6 +906,13 @@ final class Controller: CaptureHandler, LinkDelegate {
         var e: Effects = []
         let swallow: Bool = lock.withLock {
             if remoteSide != nil { return forward(type, event, &e) }
+            if alignRole != nil {
+                if type == .keyDown, keycode(event) == UInt16(kVK_Escape) {
+                    endVisualAlignLocked(notifyPeer: true, &e)
+                    return true
+                }
+                return false
+            }
             switch type {
             case .keyDown:
                 let code = keycode(event)
@@ -1319,6 +1428,7 @@ final class Controller: CaptureHandler, LinkDelegate {
         var e: Effects = []
         lock.withLock {
             udpFallback.reset()
+            endVisualAlignLocked(notifyPeer: false, &e)
             exitRemote(landing: nil, notifyPeer: false, reason: "disconnect", &e)
             stopBeingDriven(notifyPeer: false, reason: "disconnect", &e)
             syncActivityAssertionLocked()
@@ -1383,6 +1493,8 @@ final class Controller: CaptureHandler, LinkDelegate {
             receiveDisplays(ds)
         case let .layout(offset, stamp):
             receiveLayout(offset, stamp: stamp)
+        case let .align(active, side):
+            receiveAlign(active: active, side: side, &e)
         case let .enter(at, side, newEpoch):
             receiveEnter(at: at, side: side, epoch: newEpoch, &e)
         case let .move(moveEpoch, seq, sx, sy, flags, buttons):
@@ -1433,6 +1545,38 @@ final class Controller: CaptureHandler, LinkDelegate {
         case .same:
             break
         }
+    }
+
+    private func receiveAlign(active: Bool, side: Side?, _ e: inout Effects) {
+        guard active else {
+            endVisualAlignLocked(notifyPeer: false, &e)
+            return
+        }
+        if alignRole == .initiator {
+            // Simultaneous start: smaller device ID remains initiator; larger yields to target.
+            if let peer = link.peerID, link.myID < peer { return }
+        }
+        guard settings.enabled, !isSessionBlocked, !displays.isEmpty else {
+            sendControl(.align(active: false, side: nil))
+            return
+        }
+        endRemoteAndDrivenLocked(&e, reason: "visual_align")
+        let wasTarget = (alignRole == .target)
+        alignRole = .target
+        alignHoveredSide = side
+        if !wasTarget {
+            let wake = wakeDisplay
+            e.append { wake() }
+        }
+        if !headless {
+            let peerName = link.peerName ?? "Other Mac"
+            e.append {
+                DispatchQueue.main.async {
+                    self.visualAlign.showOrUpdateTarget(peerName: peerName, hoveredSide: side)
+                }
+            }
+        }
+        if !wasTarget { notify() }
     }
 
     private func receiveEnter(at: CGPoint, side: Side, epoch newEpoch: UInt32, _ e: inout Effects) {
@@ -1745,5 +1889,23 @@ final class Controller: CaptureHandler, LinkDelegate {
     var testLastClickCount: Int64? {
         precondition(headless)
         return lock.withLock { lastClick?.count }
+    }
+
+    func testSetPeerSupportsVisualAlign(_ supported: Bool) {
+        precondition(headless)
+        lock.withLock { peerSupportsVisualAlignOverride = supported }
+    }
+
+    func testStartVisualAlign() { testRun { startVisualAlignLocked(&$0) } }
+
+    func testUpdateVisualAlignHover(side: Side?) { testRun { _ in updateVisualAlignHoverLocked(side: side) } }
+
+    func testCommitVisualAlign(side: Side, at p: CGPoint) { testRun { commitVisualAlignLocked(side: side, at: p, &$0) } }
+
+    func testCancelVisualAlign(notifyPeer: Bool = true) { testRun { endVisualAlignLocked(notifyPeer: notifyPeer, &$0) } }
+
+    var testAlignHoveredSide: Side? {
+        precondition(headless)
+        return lock.withLock { alignHoveredSide }
     }
 }

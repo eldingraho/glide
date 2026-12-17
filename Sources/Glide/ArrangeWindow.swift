@@ -6,6 +6,7 @@ final class ArrangeWindowController: NSWindowController, NSWindowDelegate {
     private let note = NSTextField(wrappingLabelWithString: "")
     private let place = NSSegmentedControl(labels: ["Left", "Above", "Right", "Below"], trackingMode: .momentary,
                                            target: nil, action: nil)
+    private let alignVisually = NSButton(title: "Align Visually", target: nil, action: nil)
     private let forget = NSButton(title: "Forget Arrangement", target: nil, action: nil)
     private var timer: Timer?
 
@@ -13,7 +14,7 @@ final class ArrangeWindowController: NSWindowController, NSWindowDelegate {
         ctl = controller
         let w = NSWindow.makeContentWindow(title: "Arrange Displays", size: NSSize(width: 720, height: 500),
                                            styleMask: [.titled, .closable, .miniaturizable, .resizable])
-        w.minSize = NSSize(width: 480, height: 360)
+        w.minSize = NSSize(width: 580, height: 360)
         super.init(window: w)
         w.delegate = self
 
@@ -21,12 +22,18 @@ final class ArrangeWindowController: NSWindowController, NSWindowDelegate {
         note.textColor = .secondaryLabelColor
         place.target = self
         place.action = #selector(placeSide)
+        alignVisually.target = self
+        alignVisually.action = #selector(startVisualAlign)
+        alignVisually.bezelStyle = .rounded
+        alignVisually.bezelColor = .controlAccentColor
+        alignVisually.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "Align Visually")
+        alignVisually.imagePosition = .imageLeading
         forget.target = self
         forget.action = #selector(forgetArrangement)
         forget.bezelStyle = .rounded
         let placeLabel = NSTextField(labelWithString: "Put it:")
         placeLabel.textColor = .secondaryLabelColor
-        let bar = NSStackView.row([placeLabel, place, NSView(), forget], spacing: 8)
+        let bar = NSStackView.row([placeLabel, place, NSView(), alignVisually, forget], spacing: 8)
         canvas.setContentHuggingPriority(.defaultLow, for: .vertical)
         w.setPinnedContent(.windowColumn([note, canvas, bar]), fullWidth: [canvas, bar, note])
     }
@@ -55,18 +62,24 @@ final class ArrangeWindowController: NSWindowController, NSWindowDelegate {
         canvas.update(a, peerName: ctl.link.peerName ?? "Other Mac",
                       cursor: ctl.isControllingRemote ? nil : CGEvent(source: nil)?.location)
         let known = !a.peer.isEmpty
+        let connected = ctl.link.isConnected
         place.isEnabled = known
+        alignVisually.isEnabled = known && connected && Settings.shared.enabled && !ctl.isAligning
+        if known && connected && !ctl.link.peerSupportsVisualAlign {
+            alignVisually.toolTip = "Update Glide on \(peerName) to show the alignment crosshair on both Macs"
+        } else {
+            alignVisually.toolTip = "Line up your displays directly on screen with a guide line"
+        }
         forget.isEnabled = a.layout.offset != nil
         let text: String
         if !known {
-            text = ctl.link.isConnected ? "Waiting for \(peerName) to describe its displays…"
+            text = connected ? "Waiting for \(peerName) to describe its displays…"
                 : "Not connected. Once the other Mac connects, its displays appear here."
         } else if a.layout.offset == nil {
-            text = "Not arranged yet. Drag \(peerName) to where it sits on your desk, or push the cursor "
-                + "through any outer edge and Glide will place it there."
+            text = "Not arranged yet. Click Align Visually to line up your screens, drag \(peerName) to where it sits on your desk, or push the cursor through any outer edge."
         } else {
-            text = "Drag \(peerName) to match your desk. The cursor crosses at the green edges"
-                + (ctl.link.isConnected ? "." : " (not connected — showing the last arrangement).")
+            text = "Drag \(peerName) or click Align Visually to match your desk. The cursor crosses at the green edges"
+                + (connected ? "." : " (not connected — showing the last arrangement).")
         }
         if note.stringValue != text { note.stringValue = text }
     }
@@ -77,6 +90,8 @@ final class ArrangeWindowController: NSWindowController, NSWindowDelegate {
         guard place.selectedSegment >= 0, let o = a.layout.placed(on: sides[place.selectedSegment]) else { return }
         ctl.arrange(o)
     }
+
+    @objc private func startVisualAlign() { ctl.startVisualAlign() }
 
     @objc private func forgetArrangement() { ctl.arrange(nil) }
 }

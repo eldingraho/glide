@@ -103,11 +103,53 @@ enum GeoTest: TestGeometry {
         let msgs: [Msg] = [
             .displays([DisplayInfo(rect: r(-1920, -100, 1920, 1080), name: "LG UltraFine"), DisplayInfo(rect: r(0, 0, 1512, 982), name: "Built-in")]),
             .layout(offset: CGPoint(x: -1440, y: 12), stamp: 1_765_000_000_123), .layout(offset: nil, stamp: 7),
+            .align(active: true, side: nil), .align(active: true, side: .left), .align(active: true, side: .right),
+            .align(active: true, side: .top), .align(active: true, side: .bottom), .align(active: false, side: nil),
             .enter(at: CGPoint(x: 0, y: 491), side: .left, epoch: 9), .leave(at: nil, side: .right, epoch: 9),
             .leave(at: CGPoint(x: 1433, y: 300), side: .right, epoch: 10),
         ]
         let same = msgs.allSatisfy { m in (try? Msg.decode(m.encode())).map { "\($0)" == "\(m)" } ?? false }
-        check(same, "display and arrangement messages round-trip exactly")
+        check(same, "display, arrangement, and align messages round-trip exactly")
+        let badAlign = Data([11, 1, 9]) // tag=align, active=true, invalid side=9
+        check((try? Msg.decode(badAlign)) == nil, "align message with invalid side byte is rejected")
+
+        print("— Visual alignment (exact flush without magnetic pull)")
+        let bigMon = [r(0, 0, 2560, 1440)]
+        let mbp16 = [r(0, 0, 1728, 1117)]
+        var va = Layout(local: bigMon, peer: mbp16, offset: nil)
+        // Aim 30pt above bottom-flush (within magnetic pull of 67pt): visuallyAligned must NOT snap it away.
+        let aimY: CGFloat = 1440 - 1117 - 30 + 1117 / 2.0 // 851.5 -> expected o.y = 293 (bottom-flush would be 323)
+        if let o = va.visuallyAligned(side: .right, at: CGPoint(x: 2559, y: aimY)) {
+            va.offset = o
+            check(o == CGPoint(x: 2560, y: 293), "visual align preserves exact offset without magnetic edge snap (got \(o))")
+            check(!overlaps(va) && !va.linkEdges().isEmpty, "visually aligned layout is non-overlapping with a valid crossing edge")
+            check(va.flushSide() == .right, "flushSide recognizes exact visually aligned offset")
+            if let hop = va.edgeHops(at: CGPoint(x: 2559, y: aimY)).first {
+                check(abs(hop.to.y - 1117 / 2.0) <= 1, "crossing at the laser line lands right on the peer centerline (got \(hop.to))")
+            } else { check(false, "crossing at the visually aligned laser line succeeds") }
+        } else { check(false, "visuallyAligned right side returns an offset") }
+        // Low laptop near bottom-right corner (like a laptop on a desk beside a tall raised monitor)
+        if let oLow = va.visuallyAligned(side: .right, at: CGPoint(x: 2559, y: 1320)) {
+            va.offset = oLow
+            check(oLow.x == 2560 && abs(oLow.y - (1320 - 558.5).rounded()) <= 1,
+                  "low laptop beside tall monitor aligns cleanly near bottom edge (got \(oLow))")
+            if let hop = va.edgeHops(at: CGPoint(x: 2559, y: 1320)).first {
+                check(abs(hop.to.y - 558.5) <= 1, "low laptop crossing hits peer midY (got \(hop.to))")
+            } else { check(false, "low laptop crossing succeeds") }
+        } else { check(false, "low laptop visual alignment") }
+        // Vertical (top/bottom) visual alignment
+        if let oTop = va.visuallyAligned(side: .top, at: CGPoint(x: 1100, y: 0)) {
+            va.offset = oTop
+            check(oTop == CGPoint(x: 236, y: -1117), "top visual alignment centers peer X on laser (got \(oTop))")
+            check(va.flushSide() == .top, "flushSide recognizes top visual alignment")
+        } else { check(false, "top visual alignment") }
+        // Multi-display peer: aligns against facing (outermost opposite) display
+        var vaPeer2 = Layout(local: bigMon, peer: peerTwo, offset: nil)
+        if let o = vaPeer2.visuallyAligned(side: .right, at: CGPoint(x: 2559, y: 700)) {
+            vaPeer2.offset = o
+            // peerTwo leftmost display is (-1920, -100, 1920, 1080) with midY = 440 -> o.y = 700 - 440 = 260, o.x = 2560 - (-1920) = 4480
+            check(o == CGPoint(x: 4480, y: 260), "multi-display peer visual align targets facing display centerline (got \(o))")
+        } else { check(false, "multi-display peer visual align") }
 
         // A laptop with a big monitor above it, and a second laptop dropped just to the
         // right of the first with a small gap. Both built-in displays should end up touching.

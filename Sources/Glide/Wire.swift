@@ -27,12 +27,15 @@ enum Side: UInt8, CaseIterable {
 enum PeerCaps {
     static let tcpFallback: UInt32 = 1 << 0
     static let bleBeacon: UInt32 = 1 << 1
+    static let visualAlign: UInt32 = 1 << 2
 }
 
 enum Msg {
     case hello(id: String, name: String, version: UInt16, udpPort: UInt16, caps: UInt32 = 0)
     case displays([DisplayInfo])
     case layout(offset: CGPoint?, stamp: UInt64)
+    /// Visual display alignment overlay state. `side` is the initiator's currently hovered edge.
+    case align(active: Bool, side: Side?)
     case enter(at: CGPoint, side: Side, epoch: UInt32)
     case leave(at: CGPoint?, side: Side, epoch: UInt32)
     case nudge(at: CGPoint, side: Side, progress: Double)
@@ -74,6 +77,8 @@ enum Msg {
             }
         case let .layout(offset, stamp):
             w.tag(.layout); w.optionalPoint(offset); w.int(stamp)
+        case let .align(active, side):
+            w.tag(.align); w.bool(active); w.u8(side.map { $0.rawValue + 1 } ?? 0)
         case let .key(kind, keycode, flags, autorepeat):
             w.tag(.key); w.u8(kind); w.int(keycode); w.int(flags); w.bool(autorepeat)
         case let .button(type, button, flags, seq, sumX, sumY):
@@ -114,6 +119,17 @@ enum Msg {
             }
             return .displays(ds)
         case .layout: return .layout(offset: try r.optionalPoint(), stamp: try r.int())
+        case .align:
+            let active = try r.bool()
+            let rawSide = try r.u8()
+            let side: Side?
+            if rawSide == 0 {
+                side = nil
+            } else {
+                guard let s = Side(rawValue: rawSide - 1) else { throw WireError.badSide }
+                side = s
+            }
+            return .align(active: active, side: side)
         case .key: return .key(kind: try r.u8(), keycode: try r.int(), flags: try r.int(), autorepeat: try r.bool())
         case .button: return .button(type: try r.int(), button: try r.u8(), flags: try r.int(),
                                      seq: try r.int(), sumX: try r.f64(), sumY: try r.f64())
@@ -133,7 +149,7 @@ enum Msg {
 /// The first byte of every encoded `Msg`. Raw values are the wire format: never change them.
 private enum Tag: UInt8 {
     case hello = 1, enter = 2, leave = 3, nudge = 4, key = 5, button = 6, event = 7, releaseAll = 8
-    case displays = 9, layout = 10
+    case displays = 9, layout = 10, align = 11
     case move = 20, ping = 21, pong = 22
 }
 
